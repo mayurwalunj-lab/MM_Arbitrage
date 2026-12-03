@@ -342,7 +342,7 @@ async function checkPublicExchange() {
   const ccxt = require('ccxt');
   const exchanges = [
     { name: 'bitmart', instance: new ccxt.bitmart({ enableRateLimit: true }) },
-    { name: 'lbank', instance: new ccxt.lbank({ enableRateLimit: true }) }
+    { name: 'lbank', instance: require('../shared/lbank_client').createLbankClient() } // V2 or V3 by LBANK_API_VERSION
   ];
   for (const item of exchanges) {
     await item.instance.loadMarkets();
@@ -382,33 +382,20 @@ async function checkPrivateBalances() {
         enableRateLimit: true
       })
     },
-    {
-      name: 'lbank bot A',
-      instance: new ccxt.lbank({
-        apiKey: envValue('LBANK_BOT_A_API_KEY'),
-        secret: envValue('LBANK_BOT_A_SECRET'),
-        enableRateLimit: true
-      })
-    },
-    {
-      name: 'lbank bot B',
-      instance: new ccxt.lbank({
-        apiKey: envValue('LBANK_BOT_B_API_KEY'),
-        secret: envValue('LBANK_BOT_B_SECRET'),
-        enableRateLimit: true
-      })
-    },
-    {
-      name: 'lbank grid',
-      instance: new ccxt.lbank({
-        apiKey: envValue('LBANK_GRID_API_KEY'),
-        secret: envValue('LBANK_GRID_SECRET'),
-        enableRateLimit: true
-      })
-    }
+    // LBank: V2 (ccxt) or V3 per LBANK_VOLUME_API_VERSION / LBANK_GRID_API_VERSION /
+    // LBANK_API_VERSION, read the same way the bots read their balances.
+    ...[
+      ['lbank bot A', 'volume', 'LBANK_BOT_A_API_KEY', 'LBANK_BOT_A_SECRET'],
+      ['lbank bot B', 'volume', 'LBANK_BOT_B_API_KEY', 'LBANK_BOT_B_SECRET'],
+      ['lbank grid', 'grid', 'LBANK_GRID_API_KEY', 'LBANK_GRID_SECRET']
+    ].map(([name, account, keyEnv, secretEnv]) => {
+      const lb = require('../shared/lbank_client');
+      const instance = lb.createLbankClient({ account, keyEnv, secretEnv });
+      return { name, instance, balance: () => lb.lbankSpotBalance(instance) };
+    })
   ];
   for (const item of exchanges) {
-    const balance = await item.instance.fetchBalance();
+    const balance = item.balance ? await item.balance() : await item.instance.fetchBalance();
     assert(balance && typeof balance === 'object', `${item.name} returned invalid balance`);
   }
 }

@@ -32,7 +32,7 @@
 require('dotenv').config({ path: require('path').join(__dirname, '..', '.env'), quiet: true });
 
 const { execFile } = require('child_process');
-const ccxt = require('ccxt');
+const { createLbankClient, lbankSpotBalance, lbankVersion, lbankEnv } = require('../shared/lbank_client');
 const mysql = require('mysql2/promise');
 const { ethers } = require('ethers');
 const telegram = require('../shared/telegram');
@@ -203,9 +203,7 @@ const gridState = { ex: null, bad: 0 };
 
 async function checkGrid() {
   if (!gridState.ex) {
-    if (!process.env.LBANK_GRID_API_KEY || !process.env.LBANK_GRID_SECRET) throw new Error('LBANK_GRID_API_KEY / LBANK_GRID_SECRET not set');
-    const ex = new ccxt.lbank({ apiKey: process.env.LBANK_GRID_API_KEY, secret: process.env.LBANK_GRID_SECRET, enableRateLimit: true, timeout: 20000, options: { defaultType: 'spot', adjustForTimeDifference: true } });
-    ex.has.fetchCurrencies = false; // see LBank_GridManager: that endpoint is rate-limited and blocks startup
+    const ex = lbankClient(BAL_ACCOUNTS.find((a) => a.name === 'grid')); // V2 or V3, same as the grid bot
     await ex.loadMarkets();
     gridState.ex = ex;
   }
@@ -463,11 +461,17 @@ const BAL_ACCOUNTS = [
   { name: 'grid', role: 'grid', key: 'LBANK_GRID_API_KEY', secret: 'LBANK_GRID_SECRET' }
 ];
 
+// One client per account, on the same API version as the bot that owns it
+// (grid: LBANK_GRID_API_VERSION, botA/botB: LBANK_VOLUME_API_VERSION, else
+// LBANK_API_VERSION). In V3 the keys come from LBANK_V3_* when set.
 function lbankClient(acc) {
   if (balState.ex[acc.name]) return balState.ex[acc.name];
-  if (!process.env[acc.key] || !process.env[acc.secret]) throw new Error(`${acc.key} / ${acc.secret} not set`);
-  const ex = new ccxt.lbank({ apiKey: process.env[acc.key], secret: process.env[acc.secret], enableRateLimit: true, timeout: 20000, options: { defaultType: 'spot', adjustForTimeDifference: true } });
-  ex.has.fetchCurrencies = false;
+  const account = acc.role === 'grid' ? 'grid' : 'volume';
+  const version = lbankVersion(account);
+  if (!lbankEnv(acc.key, version) || !lbankEnv(acc.secret, version)) {
+    throw new Error(`${version === 'v3' ? acc.key.replace(/^LBANK_/, 'LBANK_V3_') + ' or ' : ''}${acc.key} / secret not set`);
+  }
+  const ex = createLbankClient({ account, keyEnv: acc.key, secretEnv: acc.secret, timeout: 20000 });
   balState.ex[acc.name] = ex;
   return ex;
 }
@@ -478,11 +482,13 @@ async function readBalances() {
   const rows = [];
   for (const acc of BAL_ACCOUNTS) {
     try {
-      const b = await lbankClient(acc).fetchBalance();
+      // Same balance read as the bots use (V2 user_info_account.do / V3 wallet-balance).
+      const b = await lbankSpotBalance(lbankClient(acc));
       const g = (c, k) => Number((b[c] || {})[k]) || 0;
+      const total = (c) => g(c, 'free') + g(c, 'used');
       rows.push({
-        ...acc, usdt: g('USDT', 'total'), usdtUsed: g('USDT', 'used'), l1x: g('L1X', 'total'), l1xUsed: g('L1X', 'used'),
-        l1xUsd: price ? g('L1X', 'total') * price : null
+        ...acc, usdt: total('USDT'), usdtUsed: g('USDT', 'used'), l1x: total('L1X'), l1xUsed: g('L1X', 'used'),
+        l1xUsd: price ? total('L1X') * price : null
       });
     } catch (e) {
       rows.push({ ...acc, error: String(e.message).slice(0, 120) });

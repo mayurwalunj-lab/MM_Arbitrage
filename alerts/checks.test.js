@@ -122,6 +122,14 @@ test('lastReason: newest matching line wins; info spam is skipped; colours strip
   assert.strictEqual(lastReason(['📊 BAND center', '']), null);
 });
 
+test('lastReason: LBank V3 errors (price limit, key/IP, rate limit, balance)', () => {
+  assert.strictEqual(lastReason(['❌ lbank v3 /api/v3/order/create 2022024: Order price cannot be higher than 4.68, the price limitation.']).kind, 'limit');
+  assert.strictEqual(lastReason(['{"msg":"Order failed, the price must not be higher than 4.68","error_code":"10122"}']).kind, 'limit');
+  assert.strictEqual(lastReason(['❌ lbank v3 /api/v3/order/realtime 1710016: API key IP not authorized']).kind, 'auth');
+  assert.strictEqual(lastReason(['❌ lbank v3 /api/v3/order/create 2020020: Too many visits']).kind, 'api');
+  assert.strictEqual(lastReason(['❌ lbank v3 /api/v3/order/create 2022038: Insufficient account balance']).kind, 'funds');
+});
+
 test('recentRestarts: only restarts inside the window', () => {
   const now = 1_000_000;
   assert.deepStrictEqual(recentRestarts([now - 11 * 60000, now - 9 * 60000, now], now, 10 * 60000), [now - 9 * 60000, now]);
