@@ -162,9 +162,20 @@ In V3 the keys come from `LBANK_V3_*` when set, else the usual `LBANK_*` keys.
 
 ```bash
 node scripts/lbank_v3_check.js          # 🟢 read-only: clock, balances, open orders, one order lookup (all accounts)
-node scripts/lbank_v3_check.js grid     # 🟢 one account (grid | botA | botB)
+node scripts/lbank_v3_check.js grid     # 🟢 one account (grid | botA | botB | test)
 node --test shared/lbank_v3.test.js     # 🟢 V3 client unit tests (signing checked against LBank's sample code)
 ```
+
+Order tests on the separate **test** account (`LBANK_V3_TEST_API_KEY` / `LBANK_V3_TEST_SECRET`).
+They place REAL orders, ask you to type YES, and are capped at $3 each:
+```bash
+node scripts/lbank_v3_check.js test --order-test              # 🟡 ~$1.20 buy 10% under market (won't fill) → find, look up, cancel, verify; then cancel-all check
+node scripts/lbank_v3_check.js test --order-test --side sell  # 🟡 same with a sell 10% above market (needs ~0.2 L1X)
+node scripts/lbank_v3_check.js test --fill-test               # 🔴 ~$1.20 buy AT the best ask (fills, fee ~$0.001) → LBank reports filled, balance moves
+node scripts/lbank_v3_check.js test --fill-test --side sell   # 🔴 sell it back at the best bid
+```
+Any test order is cancelled if a step fails. On grid/botA/botB the order tests
+need `--live-account` (and skip the cancel-all check, which would cancel every order).
 
 ✅ Cutover, per bot (grid first is fine; botA + botB always together):
 1. LBank has upgraded the account(s) and enabled market-maker + **order create/cancel** (beta) access.
