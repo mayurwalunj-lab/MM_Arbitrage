@@ -42,8 +42,11 @@ const GRID_CONFIG = {
     // Dry run mode
     dryRun: process.env.BOT_DRY_RUN !== 'false', // env-driven: dry-run unless BOT_DRY_RUN=false
     
-    // Minimum balances required
-    minUsdtBalance: 10,
+    // Minimum balances required. The buy side turns on with any USDT that
+    // covers LBank's $1 minimum order; each order is still checked against the
+    // free balance, so the nearest buys get placed and the rest are skipped.
+    // (It was $10, the whole $10 buy side, so a partly funded side placed nothing.)
+    minUsdtBalance: 1,
     minL1xBalance: 5,
     
     // Price Range Grid Configuration (BitMart-style)
