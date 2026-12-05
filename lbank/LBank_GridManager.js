@@ -73,13 +73,14 @@ const GRID_CONFIG = {
             { minPrice: 11.475, maxPrice: 11.73, totalValue: 275, ordersPerRange: 1, spacing: 'wide' },    // +35-38%
         ],
 
-        // BUY SIDE (Bids) - Below current price. $120 total for now (the grid
-        // account is short of USDT), all within 1%. This is under LBank's $500
-        // depth rule; the full side was $520 (270 / 230 / 20).
+        // BUY SIDE (Bids) - Below current price. $10 total for now, all within
+        // 1%: one order per range, since $10 split 11 ways would put orders under
+        // LBank's $1 minimum. Was $120 (62 / 53 / 5, 11 orders); the full side
+        // was $520 (270 / 230 / 20). This is under LBank's $500 depth rule.
         buy: [
-            { minPrice: 8.4575, maxPrice: 8.4702, totalValue: 62, ordersPerRange: 5, spacing: 'medium' }, // -0.35-0.5%
-            { minPrice: 8.4448, maxPrice: 8.4575, totalValue: 53, ordersPerRange: 5, spacing: 'medium' }, // -0.5-0.65%
-            { minPrice: 8.4193, maxPrice: 8.4448, totalValue: 5, ordersPerRange: 1, spacing: 'medium' },  // -0.65-0.95%
+            { minPrice: 8.4575, maxPrice: 8.4702, totalValue: 4, ordersPerRange: 1, spacing: 'medium' }, // -0.35-0.5%
+            { minPrice: 8.4448, maxPrice: 8.4575, totalValue: 4, ordersPerRange: 1, spacing: 'medium' }, // -0.5-0.65%
+            { minPrice: 8.4193, maxPrice: 8.4448, totalValue: 2, ordersPerRange: 1, spacing: 'medium' },  // -0.65-0.95%
         ]
     },
     
