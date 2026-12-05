@@ -98,9 +98,14 @@ const REASON_RULES = [
   ['room', 'no trade room', /No trade room/i],
   ['room', 'best ask below the floor (gatekeeper)', /GATEKEEPER/],
   ['frozen', 'price band frozen', /Band frozen/i],
-  ['funds', 'not enough balance', /Funds low|insufficient|not enough|Send ~[\d.]+ WL1X/i],
+  ['funds', 'not enough balance', /Funds low|insufficient|not enough|ab is not enough|Send ~[\d.]+ WL1X/i],
   ['stopped', 'engine stopped', /ENGINE STOPPED|STOP file|HALT/],
-  ['api', 'exchange / RPC unreachable', /Failed to connect|fetch failed|ENOTFOUND|EAI_AGAIN|Could not resolve|ECONNRESET|ETIMEDOUT|Gateway Time-out|nonsupport|Too Many Requests|\b429\b/i],
+  // LBank's price limit around the last price (V2 10122 "price must not be higher
+  // than", V3 2022024/2021171 "...the price limitation")
+  ['limit', 'LBank price limit blocks orders', /price limitation|price must not be (higher|lower) than|times the open price/i],
+  // LBank V3 gateway: bad key / IP not whitelisted / permission / signature
+  ['auth', 'LBank API key / permission problem', /Invalid api key|Ip not allowed|IP not authorized|permission (denied|not enabled)|Invalid signature|Api key expired|API not configured|API disabled|category mismatch|Trade banned|trading banned|openapi trade not allow/i],
+  ['api', 'exchange / RPC unreachable', /Failed to connect|fetch failed|ENOTFOUND|EAI_AGAIN|Could not resolve|ECONNRESET|ETIMEDOUT|Gateway Time-out|nonsupport|Too Many Requests|Too many visits|System busy|timed out|\b429\b/i],
   ['price', 'price source stale / unreadable', /stale|unreadable|no price|gap to Uniswap/i],
   ['paused', 'swaps paused after failures', /swaps paused/i],
   ['failed', 'orders failing', /ABORT|Aborting|Fills not confirmed|Maker Failed|Taker Failed|swap failed|FAILED/],

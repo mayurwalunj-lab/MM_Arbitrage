@@ -4,7 +4,7 @@
 // LBank Exchange Version
 // ============================================================
 
-const ccxt = require('ccxt');
+const { createLbankClient, lbankSpotBalance, lbankVersion } = require('../shared/lbank_client'); // V2 (ccxt) or V3 by LBANK_GRID_API_VERSION / LBANK_API_VERSION
 const mysql = require('mysql2/promise');
 const path = require('path');
 const fs = require('fs');
@@ -73,13 +73,14 @@ const GRID_CONFIG = {
             { minPrice: 11.475, maxPrice: 11.73, totalValue: 275, ordersPerRange: 1, spacing: 'wide' },    // +35-38%
         ],
 
-        // BUY SIDE (Bids) - Below current price. $120 total for now (the grid
-        // account is short of USDT), all within 1%. This is under LBank's $500
-        // depth rule; the full side was $520 (270 / 230 / 20).
+        // BUY SIDE (Bids) - Below current price. $10 total for now, all within
+        // 1%: one order per range, since $10 split 11 ways would put orders under
+        // LBank's $1 minimum. Was $120 (62 / 53 / 5, 11 orders); the full side
+        // was $520 (270 / 230 / 20). This is under LBank's $500 depth rule.
         buy: [
-            { minPrice: 8.4575, maxPrice: 8.4702, totalValue: 62, ordersPerRange: 5, spacing: 'medium' }, // -0.35-0.5%
-            { minPrice: 8.4448, maxPrice: 8.4575, totalValue: 53, ordersPerRange: 5, spacing: 'medium' }, // -0.5-0.65%
-            { minPrice: 8.4193, maxPrice: 8.4448, totalValue: 5, ordersPerRange: 1, spacing: 'medium' },  // -0.65-0.95%
+            { minPrice: 8.4575, maxPrice: 8.4702, totalValue: 4, ordersPerRange: 1, spacing: 'medium' }, // -0.35-0.5%
+            { minPrice: 8.4448, maxPrice: 8.4575, totalValue: 4, ordersPerRange: 1, spacing: 'medium' }, // -0.5-0.65%
+            { minPrice: 8.4193, maxPrice: 8.4448, totalValue: 2, ordersPerRange: 1, spacing: 'medium' },  // -0.65-0.95%
         ]
     },
     
@@ -157,7 +158,15 @@ function isGridOrder(order) {
 }
 
 function generateGridClientOrderId() {
-    return GRID_ORDER_PREFIX + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+    const id = GRID_ORDER_PREFIX + Date.now() + '_' + Math.random().toString(36).slice(2, 10);
+    // V3's orderLinkId is "currently 36 characters": pad with more random
+    // characters so it is exactly 36, still starting with the grid_ prefix.
+    if (gridBot && gridBot.apiVersion === 'v3') {
+        let pad = '';
+        while (id.length + pad.length < 36) pad += Math.random().toString(36).slice(2);
+        return (id + pad).slice(0, 36);
+    }
+    return id;
 }
 
 // ============================================================
@@ -312,18 +321,39 @@ async function detectAndLogFilledOrders(bot, openGridOrderIds) {
             ORDER BY e1.id DESC
         `);
         const gone = (rows || []).filter((r) => !openSet.has(r.order_id));
+        // V3 can look up 50 orders in one call; V2 needs one call per order.
+        const batch = typeof bot.fetchOrdersByIds === 'function';
+        const perRound = batch ? 50 : FILL_CHECKS_PER_ROUND;
+        let looked = null; // V3: id -> order, from one batched lookup
+        if (batch && gone.length) {
+            try {
+                const found = await bot.fetchOrdersByIds(gone.slice(0, perRound).map((r) => r.order_id), GRID_CONFIG.pair);
+                looked = new Map(found.filter((o) => o && o.id).map((o) => [String(o.id), o]));
+            } catch (e) {
+                log(`⚠️ Could not check ${Math.min(gone.length, perRound)} gone grid order(s): ${e.message} — will check again`, 'warn');
+                return;
+            }
+        }
         let checked = 0;
         for (const r of gone) {
-            if (!isRunning || checked >= FILL_CHECKS_PER_ROUND) break;
+            if (!isRunning || checked >= perRound) break;
             checked++;
             const loggedPrice = parseFloat(r.price);
             let order;
-            try {
-                order = await bot.fetchOrder(r.order_id, GRID_CONFIG.pair);
-            } catch (e) {
-                log(`⚠️ Could not check grid order ${r.order_id} (${r.side} @ $${loggedPrice.toFixed(4)}): ${e.message} — will check again`, 'warn');
-                await delay(300);
-                continue;
+            if (looked) {
+                order = looked.get(String(r.order_id));
+                if (!order) {
+                    log(`⚠️ Grid order ${r.order_id} (${r.side} @ $${loggedPrice.toFixed(4)}) not returned by LBank — will check again`, 'warn');
+                    continue;
+                }
+            } else {
+                try {
+                    order = await bot.fetchOrder(r.order_id, GRID_CONFIG.pair);
+                } catch (e) {
+                    log(`⚠️ Could not check grid order ${r.order_id} (${r.side} @ $${loggedPrice.toFixed(4)}): ${e.message} — will check again`, 'warn');
+                    await delay(300);
+                    continue;
+                }
             }
             const res = classifyGoneOrder(order, loggedPrice);
             const base = { orderId: r.order_id, clientOrderId: r.client_order_id, side: r.side, priceRange: r.price_range };
@@ -340,7 +370,7 @@ async function detectAndLogFilledOrders(bot, openGridOrderIds) {
             } else if (res.action === 'UNKNOWN') {
                 log(`⚠️ Grid order ${r.order_id} status unclear (${order && order.status}) — will check again`, 'warn');
             }
-            await delay(300);
+            if (!looked) await delay(300); // V2: one API call per order
         }
         if (gone.length > checked) log(`ℹ️ ${gone.length - checked} more gone grid order(s) to check next round`, 'info');
     } catch (e) {
@@ -351,19 +381,8 @@ async function detectAndLogFilledOrders(bot, openGridOrderIds) {
 // ============================================================
 // API FUNCTIONS
 // ============================================================
-// ccxt's lbank.fetchBalance() calls /supplement/user_info.do, which returns
-// "Internal error" for this account (auth is fine — other signed calls work).
-// /supplement/user_info_account.do works and returns clean {asset,free,locked}
-// rows, so read balances directly from it.
-async function lbankSpotBalance(bot) {
-    const r = await bot.spotPrivatePostSupplementUserInfoAccount({});
-    const rows = (r && r.data && r.data.balances) || [];
-    const out = {};
-    for (const row of rows) {
-        out[String(row.asset || '').toUpperCase()] = { free: parseFloat(row.free) || 0, used: parseFloat(row.locked) || 0 };
-    }
-    return out;
-}
+// Balances: lbankSpotBalance (shared/lbank_client.js) reads V2's
+// user_info_account.do or V3's wallet-balance, as { USDT: { free, used }, ... }.
 
 async function checkBalances(bot) {
     if (GRID_CONFIG.dryRun) {
@@ -861,27 +880,13 @@ async function startGridManager() {
     // Initialize database
     await initDatabase();
     
-    // Initialize bot
-    const exchangeOptions = {
-        enableRateLimit: true,
-        options: {
-            'defaultType': 'spot',
-            'adjustForTimeDifference': true
-        }
-    };
-    
-    gridBot = new ccxt.lbank({
-        apiKey: GRID_CONFIG.bot.apiKey,
-        secret: GRID_CONFIG.bot.secret,
-        ...exchangeOptions
-    });
-    // LBank's fetchCurrencies hits /v2/withdrawConfigs.do (heavily rate-limited,
-    // 429) and blocks startup. The grid only trades, so skip currency loading.
-    gridBot.has.fetchCurrencies = false;
+    // Initialize bot: V2 (ccxt) or V3, by LBANK_GRID_API_VERSION / LBANK_API_VERSION.
+    // In V3 the keys come from LBANK_V3_GRID_API_KEY/SECRET when set.
+    gridBot = createLbankClient({ account: 'grid', keyEnv: 'LBANK_GRID_API_KEY', secretEnv: 'LBANK_GRID_SECRET' });
 
     try {
         await gridBot.loadMarkets();
-        log("✅ Connected to LBank", 'info');
+        log(`✅ Connected to LBank (API ${gridBot.apiVersion || lbankVersion('grid')})`, 'info');
     } catch (e) {
         log(`❌ Failed to connect: ${e.message}`, 'warn');
         isRunning = false;

@@ -248,9 +248,15 @@ function quoteAverageUsd({ amountInL1x, amountOutWeth, l1x, weth, ethUsdPrice })
 }
 
 async function fetchExchangeEthUsdt(exchangeId) {
-  const Exchange = ccxt[exchangeId];
-  if (!Exchange) throw new Error(`Unsupported exchange: ${exchangeId}`);
-  const exchange = new Exchange({ enableRateLimit: true });
+  let exchange;
+  if (exchangeId === 'lbank') {
+    // V2 (ccxt) or V3 public ticker, by LBANK_API_VERSION.
+    exchange = require('../shared/lbank_client').createLbankClient();
+  } else {
+    const Exchange = ccxt[exchangeId];
+    if (!Exchange) throw new Error(`Unsupported exchange: ${exchangeId}`);
+    exchange = new Exchange({ enableRateLimit: true });
+  }
   const ticker = await exchange.fetchTicker('ETH/USDT');
   const candidates = [ticker.last, ticker.close, ticker.bid, ticker.ask]
     .map((value) => Number(value))

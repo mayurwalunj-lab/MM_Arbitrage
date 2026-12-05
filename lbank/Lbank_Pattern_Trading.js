@@ -1,7 +1,7 @@
 const express = require('express');
 const http = require('http');
 const { Server } = require("socket.io");
-const ccxt = require('ccxt');
+const { createLbankClient, lbankSpotBalance } = require('../shared/lbank_client'); // V2 (ccxt) or V3 by LBANK_VOLUME_API_VERSION / LBANK_API_VERSION
 const path = require('path');
 const mysql = require('mysql2/promise');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
@@ -584,17 +584,14 @@ async function cancelPendingOrders(botA, botB) {
     } catch (e) {}
 }
 
-// ccxt's lbank.fetchBalance() calls /supplement/user_info.do, which returns
-// "Internal error" for this account (auth is fine — other signed calls work).
-// /supplement/user_info_account.do works and returns clean {asset,free,locked}.
-async function lbankSpotBalance(bot) {
-    const r = await bot.spotPrivatePostSupplementUserInfoAccount({});
-    const rows = (r && r.data && r.data.balances) || [];
-    const out = {};
-    for (const row of rows) {
-        out[String(row.asset || '').toUpperCase()] = { free: parseFloat(row.free) || 0, used: parseFloat(row.locked) || 0 };
-    }
-    return out;
+// Balances: lbankSpotBalance (shared/lbank_client.js) reads V2's
+// user_info_account.do or V3's wallet-balance, as { USDT: { free, used }, ... }.
+
+// botA / botB client: V2 (ccxt) or V3 by LBANK_VOLUME_API_VERSION / LBANK_API_VERSION.
+// Both always use the same version (they trade against each other). In V3 the
+// keys come from LBANK_V3_BOT_A_API_KEY etc. when set.
+function makeBot(letter) {
+    return createLbankClient({ account: 'volume', keyEnv: `LBANK_BOT_${letter}_API_KEY`, secretEnv: `LBANK_BOT_${letter}_SECRET` });
 }
 
 async function checkBalances(bot, botName) {
@@ -735,15 +732,11 @@ async function runLiveEngine() {
     isRunning = true;
     io.emit('status_update', true);
 
-    const exOpt = { enableRateLimit: true, options: { 'defaultType': 'spot', 'adjustForTimeDifference': true } };
     try {
         // assign the module-level botA/botB (no `let` — so cancelAllOrders can reuse them)
-        botA = new ccxt.lbank({ apiKey: CONFIG.botA.apiKey, secret: CONFIG.botA.secret, ...exOpt });
-        botB = new ccxt.lbank({ apiKey: CONFIG.botB.apiKey, secret: CONFIG.botB.secret, ...exOpt });
-        // LBank's fetchCurrencies hits /v2/withdrawConfigs.do, which is heavily
-        // rate-limited (429) and blocks startup + cancelAllOrders. We only trade,
-        // so skip currency loading entirely — loadMarkets then only needs markets.
-        botA.has.fetchCurrencies = false; botB.has.fetchCurrencies = false;
+        botA = makeBot('A');
+        botB = makeBot('B');
+        broadcastLog(`🔌 LBank API ${botA.apiVersion || 'v2'}`, 'info');
         if(!CONFIG.dryRun) { await botA.loadMarkets(); await botB.loadMarkets(); }
     } catch(e) { isRunning = false; return broadcastLog("❌ Init Failed: " + e.message, 'warn'); }
 
@@ -1081,10 +1074,8 @@ async function cancelAllOrders() {
         // fall back to fresh ones (still rate-limited) if the engine never ran —
         // the old code made un-throttled instances that reloaded markets every
         // call, which is what tripped LBank's Cloudflare rate-limit and crashed.
-        const a = botA || new ccxt.lbank({ apiKey: CONFIG.botA.apiKey, secret: CONFIG.botA.secret, enableRateLimit: true });
-        const b = botB || new ccxt.lbank({ apiKey: CONFIG.botB.apiKey, secret: CONFIG.botB.secret, enableRateLimit: true });
-        // skip fetchCurrencies (withdrawConfigs.do 429) on freshly-made fallbacks too
-        a.has.fetchCurrencies = false; b.has.fetchCurrencies = false;
+        const a = botA || makeBot('A');
+        const b = botB || makeBot('B');
         await a.cancelAllOrders(CONFIG.pair);
         await b.cancelAllOrders(CONFIG.pair);
         broadcastLog("🚨 EMERGENCY STOP: All Orders Cancelled.", 'warn');
