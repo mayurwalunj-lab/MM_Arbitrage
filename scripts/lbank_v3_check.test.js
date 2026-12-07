@@ -4,16 +4,26 @@
 // The order tests run against a simulated exchange — nothing reaches LBank.
 const test = require('node:test');
 const assert = require('node:assert');
-const { parseArgs, testOrderId, sizeFor, placeAndCancel, cancelAllCheck, fillTest, MAX_TEST_USD } = require('./lbank_v3_check');
+const { parseArgs, testOrderId, sizeFor, placeAndCancel, cancelAllCheck, fillTest, multiTest, MAX_TEST_USD } = require('./lbank_v3_check');
 
 const noSleep = async () => {};
 
-// A tiny in-memory L1X/USDT exchange with the LbankV3 method names.
-function fakeExchange({ bid = 6.97, ask = 7.03, usdt = 20, l1x = 5, echoCid = true, fills = true, cancelFails = 0, lookupFails = false } = {}) {
+// A tiny in-memory L1X/USDT exchange with the LbankV3 method names. Resting
+// orders lock their funds; it refuses orders past +-50% of the last price
+// (priceLimit) and orders bigger than the free balance (fundsCheck), with
+// LBank-style messages. lockedField: where the raw wallet row reports locked
+// funds ('assetFrozenAmount' is what shared/lbank_v3.js reads).
+function fakeExchange({ bid = 6.97, ask = 7.03, usdt = 20, l1x = 5, echoCid = true, fills = true, cancelFails = 0, lookupFails = false,
+  priceLimit = true, fundsCheck = true, lockedField = 'assetFrozenAmount' } = {}) {
   const orders = new Map();
   let n = 0;
   let cancelFailsLeft = cancelFails;
+  const last = (bid + ask) / 2;
   const bal = { USDT: { free: usdt, used: 0 }, L1X: { free: l1x, used: 0 } };
+  const lockOf = (o) => (o.side === 'buy' ? ['USDT', (o.amount - o.filled) * o.price] : ['L1X', o.amount - o.filled]);
+  const unlock = (o) => { const [cur, v] = lockOf(o); bal[cur].used -= v; bal[cur].free += v; };
+  const row = (cur) => ({ currency: cur, availableBalance: String(bal[cur].free), assetFrozenAmount: lockedField === 'assetFrozenAmount' ? String(bal[cur].used) : '0', lockedAmount: lockedField === 'lockedAmount' ? String(bal[cur].used) : '' });
+  const parsed = (cur) => ({ free: bal[cur].free, used: lockedField === 'assetFrozenAmount' ? bal[cur].used : 0 });
   const view = (o) => ({ ...o, remaining: o.amount - o.filled, clientOrderId: echoCid ? o.clientOrderId : undefined });
   const ex = {
     orders, bal,
@@ -23,16 +33,20 @@ function fakeExchange({ bid = 6.97, ask = 7.03, usdt = 20, l1x = 5, echoCid = tr
     amountToPrecision: (_s, a) => (Math.floor(Number(a) * 100 + 1e-9) / 100).toFixed(2),
     fetchOrderBook: async () => ({ bids: [[bid, 10]], asks: [[ask, 10]] }),
     fetchTicker: async () => ({ last: (bid + ask) / 2 }),
-    fetchBalance: async () => ({ USDT: { ...bal.USDT }, L1X: { ...bal.L1X } }),
+    fetchBalance: async () => ({ USDT: parsed('USDT'), L1X: parsed('L1X'), info: { currencyWalletList: [row('USDT'), row('L1X')] } }),
     createOrder: async (_s, type, side, amount, price, params) => {
+      const o = { side, type, price: Number(price), amount: Number(amount), filled: 0, status: 'open', clientOrderId: params.clientOrderId };
+      if (priceLimit && (o.price < last * 0.5 || o.price > last * 1.5)) throw new Error('lbank v3 /api/v3/order/create 2022024: The order price exceeds the price limitation');
+      const [cur, need] = lockOf(o);
+      if (fundsCheck && need > bal[cur].free + 1e-9) throw new Error('lbank v3 /api/v3/order/create 2022038: Insufficient balance');
       const id = `o${++n}`;
-      const o = { id, side, type, price: Number(price), amount: Number(amount), filled: 0, status: 'open', clientOrderId: params.clientOrderId };
+      o.id = id;
       const crosses = side === 'buy' ? o.price >= ask : o.price <= bid;
       if (crosses && fills) {
         o.filled = o.amount; o.status = 'closed';
         if (side === 'buy') { bal.USDT.free -= o.amount * o.price; bal.L1X.free += o.amount; }
         else { bal.L1X.free -= o.amount; bal.USDT.free += o.amount * o.price; }
-      }
+      } else { bal[cur].free -= need; bal[cur].used += need; }
       orders.set(id, o);
       return { id, clientOrderId: params.clientOrderId };
     },
@@ -44,11 +58,11 @@ function fakeExchange({ bid = 6.97, ask = 7.03, usdt = 20, l1x = 5, echoCid = tr
     fetchOrdersByIds: async (ids) => ids.map((id) => orders.get(String(id))).filter(Boolean).map(view),
     cancelOrder: async (id) => {
       if (cancelFailsLeft > 0) { cancelFailsLeft--; throw new Error('request timed out'); }
-      const o = orders.get(String(id)); if (o && o.status === 'open') o.status = 'canceled'; return { id };
+      const o = orders.get(String(id)); if (o && o.status === 'open') { o.status = 'canceled'; unlock(o); } return { id };
     },
     cancelAllOrders: async () => {
       const open = [...orders.values()].filter((o) => o.status === 'open');
-      for (const o of open) o.status = 'canceled';
+      for (const o of open) { o.status = 'canceled'; unlock(o); }
       return open.map((o) => ({ id: o.id }));
     }
   };
@@ -66,6 +80,9 @@ test('parseArgs: order tests only on the test account unless --live-account', ()
   assert.match(parseArgs(['--order-test']).bad, /name the account/);
   assert.match(parseArgs(['test', '--order-test', '--side', 'up']).bad, /--side buy or --side sell/);
   assert.match(parseArgs(['nope']).bad, /unknown account/);
+  assert.strictEqual(parseArgs(['test', '--multi-test']).bad, null);
+  assert.match(parseArgs(['grid', '--multi-test', '--live-account']).bad, /only on the test account/);
+  assert.match(parseArgs(['--multi-test']).bad, /name the account/);
   const a = parseArgs(['test', '--fill-test', '--side=sell', '--yes']);
   assert.deepStrictEqual([a.account, a.fillTest, a.side, a.yes], ['test', true, 'sell', true]);
 });
@@ -151,4 +168,68 @@ test('fill test: if it does not fill, the rest is cancelled', async () => {
   assert.strictEqual(await fillTest(ex, 'buy', out, { sleep: noSleep }), false);
   assert.strictEqual(ex.openCount(), 0);
   assert.ok(out.lines.some((l) => /not filled within 15s/.test(l)));
+});
+
+const placedOrders = (ex) => [...ex.orders.values()];
+
+test('multi test: limit refused, 3 open + batch, locked read, funds refused, cancel-all — nothing fills or stays open', async () => {
+  const ex = fakeExchange({ usdt: 3.72, l1x: 3.18 }); // the test account's real balance
+  const out = collect();
+  assert.strictEqual(await multiTest(ex, 'buy', out, { sleep: noSleep }), true, out.lines.join('\n'));
+  assert.strictEqual(ex.openCount(), 0);
+  const placed = placedOrders(ex);
+  assert.strictEqual(placed.length, 3); // the two refused orders never reached the book
+  for (const o of placed) {
+    assert.strictEqual(o.filled, 0);
+    assert.ok(o.price <= 6.97 * 0.9 + 1e-9, `price ${o.price} is not 10%+ under the bid`);
+    assert.ok(o.amount * o.price < 1.2, `order $${o.amount * o.price} is not minimum size`);
+  }
+  assert.ok(Math.abs(ex.bal.USDT.free - 3.72) < 1e-9 && ex.bal.USDT.used < 1e-9, 'funds all released');
+  const text = out.lines.join('\n');
+  for (const re of [/✅ price limit.*alerts reason "limit"/, /✅ all 3 in open orders/, /✅ batch lookup of all 3 in one call.*: 3 returned, all open/,
+    /✅ locked USDT while the orders are open/, /✅ order bigger than the free USDT is refused.*alerts reason "funds"/, /✅ all 3 show cancelled/, /✅ nothing left open/]) {
+    assert.match(text, re);
+  }
+});
+
+test('multi test: sell side, 10%+ above the market', async () => {
+  const ex = fakeExchange({ usdt: 0, l1x: 3.18 });
+  const out = collect();
+  assert.strictEqual(await multiTest(ex, 'sell', out, { sleep: noSleep }), true, out.lines.join('\n'));
+  assert.strictEqual(ex.openCount(), 0);
+  for (const o of placedOrders(ex)) assert.ok(o.price >= 7.03 * 1.1 - 1e-9 && o.filled === 0);
+  assert.match(out.lines.join('\n'), /✅ order bigger than the free L1X is refused/);
+});
+
+test('multi test: locked funds reported in lockedAmount → says to read lockedAmount', async () => {
+  const ex = fakeExchange({ usdt: 3.72, lockedField: 'lockedAmount' });
+  const out = collect();
+  assert.strictEqual(await multiTest(ex, 'buy', out, { sleep: noSleep }), false);
+  assert.match(out.lines.join('\n'), /❌ locked USDT.*should read lockedAmount/);
+  assert.strictEqual(ex.openCount(), 0); // later steps still ran and cancelled everything
+});
+
+test('multi test: if LBank accepts the 60% order it is cancelled at once and reported', async () => {
+  const ex = fakeExchange({ usdt: 3.72, priceLimit: false });
+  const out = collect();
+  assert.strictEqual(await multiTest(ex, 'buy', out, { sleep: noSleep }), false);
+  const text = out.lines.join('\n');
+  assert.match(text, /❌ price limit.*LBank accepted/);
+  assert.match(text, /🧹 LBank accepted it — cancelled/);
+  assert.strictEqual(ex.openCount(), 0);
+  assert.ok(placedOrders(ex).every((o) => o.filled === 0));
+});
+
+test('multi test: if LBank accepts the too-big order it is cancelled and reported', async () => {
+  const ex = fakeExchange({ usdt: 3.72, fundsCheck: false });
+  const out = collect();
+  assert.strictEqual(await multiTest(ex, 'buy', out, { sleep: noSleep }), false);
+  assert.match(out.lines.join('\n'), /❌ order bigger than the free USDT is refused: LBank accepted/);
+  assert.strictEqual(ex.openCount(), 0);
+});
+
+test('multi test: not enough for three orders → nothing placed', async () => {
+  const ex = fakeExchange({ usdt: 2 });
+  await assert.rejects(multiTest(ex, 'buy', collect(), { sleep: noSleep }), /free USDT for three orders/);
+  assert.strictEqual(placedOrders(ex).length, 0);
 });
