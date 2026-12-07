@@ -172,6 +172,7 @@ They place REAL orders, ask you to type YES, and are capped at $3 each:
 node scripts/lbank_v3_check.js test --order-test              # 🟡 ~$1.20 buy 10% under market (won't fill) → find, look up, cancel, verify; then cancel-all check
 node scripts/lbank_v3_check.js test --order-test --side sell  # 🟡 same with a sell 10% above market (needs ~0.2 L1X)
 node scripts/lbank_v3_check.js test --multi-test              # 🟡 test account only, nothing fills: 60% order refused ("limit"), 3 min-size buys 10/12/14% under → open + one batch lookup, locked-balance field, too-big order refused ("funds"), cancel-all (needs ~$3.30 USDT; --side sell needs ~0.5 L1X)
+node scripts/lbank_v3_check.js test --load-test               # 🟡 test account only, nothing fills: 15 min-size sells 10-14% above + 3 buys 10-14% below, back to back → open orders, one batch lookup, 5 read rounds, cancel one by one; prints call times and any "too many visits" (needs ~2.1 L1X, ~$3.30 USDT)
 node scripts/lbank_v3_check.js test --fill-test               # 🔴 ~$1.20 buy AT the best ask (fills, fee ~$0.001) → LBank reports filled, balance moves
 node scripts/lbank_v3_check.js test --fill-test --side sell   # 🔴 sell it back at the best bid
 ```

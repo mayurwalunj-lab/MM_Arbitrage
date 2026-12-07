@@ -27,6 +27,14 @@
 //     3. the balance while they are open: which field LBank reports as locked
 //     4. an order bigger than the free balance should be rejected as "funds"
 //     5. cancel-all, then all three show cancelled (fill check: CANCELLED)
+//   node scripts/lbank_v3_check.js test --load-test
+//     Test account only, a grid refresh's worth of calls, faster than the grid
+//     makes them. Nothing fills: 15 minimum-size sells 10-14% above and up to
+//     3 buys 10-14% below the market, placed back to back, found in the open
+//     orders and in one batch lookup, 5 rounds of ticker / balance / open
+//     orders, then each cancelled one by one. Reports every call's time and
+//     any "too many visits" (rate limit) errors. Needs ~2.1 L1X and ~$3.30 USDT
+//     (fewer buys if the USDT is short).
 //   Options: --yes (no prompt), --live-account (allow order and fill tests on
 //   grid / botA / botB — normally only the separate test account).
 //   Every test order is at most $3 (the step-4 order is meant to be rejected;
@@ -48,6 +56,12 @@ const MAX_PROBE_USD = 40;  // cap for the --multi-test order that must be reject
 const MULTI_STEPS = [0.10, 0.12, 0.14]; // --multi-test: distance of each resting order
 const LIMIT_PROBE = 0.60;  // --multi-test: 60% away, past LBank's ±50% price limit
 const FUNDS_PROBE = 0.20;  // --multi-test: the too-big order sits 20% away
+const LOAD_SELLS = 15;     // --load-test: like the grid's 15 sells
+const LOAD_BUYS = 3;       // --load-test: like the grid's 3 buys
+const LOAD_NEAR = 0.10;    // --load-test: orders sit 10% ...
+const LOAD_FAR = 0.14;     // ... to 14% from the market
+const LOAD_READ_ROUNDS = 5;
+const RATE_LIMIT_RE = /2020020|too many (visits|requests)|\b429\b/i;
 const ACCOUNTS = {
   grid: ['LBANK_GRID_API_KEY', 'LBANK_GRID_SECRET'],
   botA: ['LBANK_BOT_A_API_KEY', 'LBANK_BOT_A_SECRET'],
@@ -60,12 +74,13 @@ const mask = (k) => (k ? `${k.slice(0, 4)}…${k.slice(-4)}` : '(not set)');
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function parseArgs(argv) {
-  const a = { account: null, orderTest: false, fillTest: false, multiTest: false, side: 'buy', yes: false, liveAccount: false, bad: null };
+  const a = { account: null, orderTest: false, fillTest: false, multiTest: false, loadTest: false, side: 'buy', yes: false, liveAccount: false, bad: null };
   for (let i = 0; i < argv.length; i++) {
     const x = argv[i];
     if (x === '--order-test') a.orderTest = true;
     else if (x === '--fill-test') a.fillTest = true;
     else if (x === '--multi-test') a.multiTest = true;
+    else if (x === '--load-test') a.loadTest = true;
     else if (x === '--yes') a.yes = true;
     else if (x === '--live-account') a.liveAccount = true;
     else if (x === '--side') a.side = String(argv[++i] || '').toLowerCase();
@@ -75,8 +90,9 @@ function parseArgs(argv) {
   }
   if (!['buy', 'sell'].includes(a.side)) a.bad = 'use --side buy or --side sell';
   if (a.account && !ACCOUNTS[a.account]) a.bad = `unknown account ${a.account} (use grid, botA, botB or test)`;
-  if ((a.orderTest || a.fillTest || a.multiTest) && !a.account) a.bad = 'name the account for an order test, e.g. "test --order-test"';
+  if ((a.orderTest || a.fillTest || a.multiTest || a.loadTest) && !a.account) a.bad = 'name the account for an order test, e.g. "test --order-test"';
   else if (a.multiTest && a.account !== 'test') a.bad = '--multi-test runs only on the test account (it uses cancel-all)';
+  else if (a.loadTest && a.account !== 'test') a.bad = '--load-test runs only on the test account (it places 18 orders and may use cancel-all)';
   else if ((a.orderTest || a.fillTest) && a.account !== 'test' && !a.liveAccount) {
     a.bad = `order tests run on the separate test account; add --live-account to run them on ${a.account}`;
   }
@@ -453,6 +469,135 @@ async function multiTest(c, side, out, { sleep = realSleep } = {}) {
   return s.ok;
 }
 
+// A grid refresh's worth of calls on the test account, back to back (the grid
+// spreads them over 5 minutes, so this is harder on the rate limit than the
+// grid is). Nothing fills: every order is 10-14% from the market. Anything
+// still open at the end is cancelled.
+async function loadTest(c, out, { sleep = realSleep, sells = LOAD_SELLS, buys = LOAD_BUYS, now = () => Date.now() } = {}) {
+  const s = stepper(out);
+  const calls = [];
+  const timed = async (kind, fn) => {
+    const t0 = now();
+    try { const r = await fn(); calls.push({ kind, ms: now() - t0, ok: true }); return r; }
+    catch (e) { calls.push({ kind, ms: now() - t0, ok: false, msg: String(e.message || e) }); throw e; }
+  };
+
+  const { bid, ask, last } = await bestPrices(c);
+  const hi = Math.max(ask || last, last);
+  const lo = Math.min(bid || last, last);
+  const pctAt = (i, n) => LOAD_NEAR + ((LOAD_FAR - LOAD_NEAR) * i) / Math.max(1, n - 1);
+  const sellPlan = Array.from({ length: sells }, (_, i) => { const price = c.priceToPrecision(PAIR, hi * (1 + pctAt(i, sells))); return { side: 'sell', price, ...sizeFor(c, Number(price), 0) }; });
+  let buyPlan = Array.from({ length: buys }, (_, i) => { const price = c.priceToPrecision(PAIR, lo * (1 - pctAt(i, buys))); return { side: 'buy', price, ...sizeFor(c, Number(price), 0) }; });
+
+  const bal = await c.fetchBalance();
+  const freeL1x = (bal.L1X && bal.L1X.free) || 0;
+  const freeUsdt = (bal.USDT && bal.USDT.free) || 0;
+  const needL1x = sellPlan.reduce((t, o) => t + Number(o.amount), 0);
+  if (freeL1x < needL1x) throw new Error(`need ${num(needL1x)} free L1X for ${sells} sells, have ${num(freeL1x)}`);
+  let usdtLeft = freeUsdt;
+  buyPlan = buyPlan.filter((o) => { if (o.cost <= usdtLeft) { usdtLeft -= o.cost; return true; } return false; });
+  if (buyPlan.length < buys) out(`   ℹ️  only ${buyPlan.length} of ${buys} buys fit in ${num(freeUsdt)} free USDT`);
+  const plan = [...sellPlan, ...buyPlan];
+
+  const placed = [];
+  const cancelled = new Set();
+  try {
+    await s.run(`place ${plan.length} orders back to back (${sellPlan.length} sells ${LOAD_NEAR * 100}-${LOAD_FAR * 100}% above, ${buyPlan.length} buys ${LOAD_NEAR * 100}-${LOAD_FAR * 100}% below)`, async () => {
+      const t0 = now();
+      const refused = [];
+      for (const o of plan) {
+        try {
+          const r = await timed('place', () => c.createOrder(PAIR, 'limit', o.side, o.amount, o.price, { clientOrderId: testOrderId('v3load_') }));
+          if (!r.id) throw new Error('no order id returned');
+          placed.push({ ...o, id: String(r.id) });
+        } catch (e) { refused.push(e.message); }
+      }
+      const secs = ((now() - t0) / 1000).toFixed(1);
+      if (refused.length) throw new Error(`${placed.length} of ${plan.length} placed in ${secs}s; refused: ${[...new Set(refused)].join(' | ')}`);
+      return `${placed.length} placed in ${secs}s`;
+    });
+    if (!placed.length) return s.ok;
+    const ids = placed.map((p) => p.id);
+
+    await s.run(`all ${placed.length} in the open orders`, async () => {
+      const seen = await until(async () => {
+        const open = new Set((await timed('open orders', () => c.fetchOpenOrders(PAIR))).map((o) => String(o.id)));
+        return ids.every((id) => open.has(id));
+      }, { sleep });
+      if (!seen) throw new Error('not all listed as open after 6s');
+      return `${placed.length} open`;
+    });
+    await s.run(`batch lookup of all ${placed.length} in one call (grid fill check)`, async () => {
+      const list = await timed('batch lookup', () => c.fetchOrdersByIds(ids, PAIR));
+      const open = list.filter((o) => ids.includes(String(o.id)) && o.status === 'open').length;
+      if (open !== placed.length) throw new Error(`${open} of ${placed.length} returned as open`);
+      return `${open} returned, all open`;
+    });
+    await s.run(`${LOAD_READ_ROUNDS} rounds of ticker + balance + open orders`, async () => {
+      for (let i = 0; i < LOAD_READ_ROUNDS; i++) {
+        await timed('ticker', () => c.fetchTicker(PAIR));
+        await timed('balance', () => c.fetchBalance());
+        await timed('open orders', () => c.fetchOpenOrders(PAIR));
+      }
+      return `${LOAD_READ_ROUNDS * 3} reads`;
+    });
+    await s.run(`cancel all ${placed.length} one by one (as the grid does)`, async () => {
+      const t0 = now();
+      const failed = [];
+      for (const p of placed) {
+        try { await timed('cancel', () => c.cancelOrder(p.id, PAIR)); cancelled.add(p.id); }
+        catch (e) { failed.push(e.message); }
+      }
+      const secs = ((now() - t0) / 1000).toFixed(1);
+      if (failed.length) throw new Error(`${cancelled.size} of ${placed.length} cancelled in ${secs}s; failed: ${[...new Set(failed)].join(' | ')}`);
+      return `${cancelled.size} cancelled in ${secs}s`;
+    });
+    await s.run('all show cancelled, nothing filled (grid fill check says CANCELLED)', async () => {
+      const list = await until(async () => {
+        const l = await timed('batch lookup', () => c.fetchOrdersByIds(ids, PAIR));
+        return l.length === ids.length && l.every((o) => o.status === 'canceled') ? l : null;
+      }, { sleep });
+      if (!list) throw new Error('not all cancelled after 6s');
+      const filled = list.filter((o) => Number(o.filled) > 0).length;
+      const wrong = list.filter((o) => classifyGoneOrder(o, Number(o.price)).action !== 'CANCELLED').length;
+      if (filled || wrong) throw new Error(`${filled} with fills, ${wrong} not seen as CANCELLED by the fill check`);
+      return `${list.length} cancelled, filled 0`;
+    });
+    await s.run('nothing left open', async () => {
+      const empty = await until(async () => (await timed('open orders', () => c.fetchOpenOrders(PAIR))).length === 0, { sleep });
+      if (!empty) throw new Error('orders still open');
+    });
+  } finally {
+    const left = placed.filter((p) => !cancelled.has(p.id));
+    if (left.length) {
+      try { await c.cancelAllOrders(PAIR); out(`   🧹 cancelled ${left.length} leftover test order(s) with cancel-all`); }
+      catch (e) {
+        for (const p of left) {
+          try { await c.cancelOrder(p.id, PAIR); out(`   🧹 cancelled test order ${p.id}`); }
+          catch (e2) { out(`   ⚠️ could not cancel test order ${p.id}: ${e2.message} — cancel it on the LBank website`); }
+        }
+      }
+    }
+  }
+
+  // Timing and rate limits over every call this test made.
+  const byKind = new Map();
+  for (const x of calls) { const k = byKind.get(x.kind) || []; k.push(x); byKind.set(x.kind, k); }
+  for (const [kind, xs] of byKind) {
+    const ms = xs.map((x) => x.ms);
+    const avg = Math.round(ms.reduce((t, v) => t + v, 0) / ms.length);
+    const bad = xs.filter((x) => !x.ok).length;
+    out(`   ⏱️  ${kind}: ${xs.length} call(s), avg ${avg} ms, max ${Math.max(...ms)} ms${bad ? `, ${bad} failed` : ''}`);
+  }
+  await s.run(`no rate-limit errors in ${calls.length} calls`, async () => {
+    const limited = calls.filter((x) => !x.ok && RATE_LIMIT_RE.test(x.msg));
+    if (limited.length) throw new Error(`${limited.length} call(s) hit LBank's rate limit: ${limited[0].msg}`);
+    const other = calls.filter((x) => !x.ok).length;
+    return other ? `${other} other failure(s), see above` : 'none';
+  });
+  return s.ok;
+}
+
 function clientFor(name) {
   const [keyEnv, secretEnv] = ACCOUNTS[name];
   const apiKey = lbankEnv(keyEnv, 'v3');
@@ -468,7 +613,8 @@ async function main() {
   if (args.bad) { out(args.bad); process.exit(2); }
 
   const pub = new LbankV3();
-  out(args.orderTest || args.fillTest || args.multiTest ? 'LBank V3 order test (places REAL orders)' : 'LBank V3 read-only check (no orders are placed or cancelled)');
+  const anyOrders = args.orderTest || args.fillTest || args.multiTest || args.loadTest;
+  out(anyOrders ? 'LBank V3 order test (places REAL orders)' : 'LBank V3 read-only check (no orders are placed or cancelled)');
   try {
     await pub.loadMarkets();
     const m = pub.market(PAIR);
@@ -487,7 +633,7 @@ async function main() {
     const c = new LbankV3({ apiKey, secret });
     let ok = await readOnlyCheck(c, out);
 
-    if (ok && (args.orderTest || args.fillTest || args.multiTest)) {
+    if (ok && anyOrders) {
       await c.loadMarkets();
       try {
         if (args.orderTest) {
@@ -501,6 +647,11 @@ async function main() {
             ok = (await multiTest(c, args.side, out)) && ok;
           } else { out('   ⏭️  not confirmed — nothing placed'); }
         }
+        if (args.loadTest) {
+          if (await confirm(`LOAD TEST on ${name}: up to ${LOAD_SELLS} minimum-size sells ${LOAD_NEAR * 100}-${LOAD_FAR * 100}% above and ${LOAD_BUYS} buys ${LOAD_NEAR * 100}-${LOAD_FAR * 100}% below the market (should not fill), placed back to back, read and looked up, then cancelled one by one — a grid refresh, faster.`, args.yes, out)) {
+            ok = (await loadTest(c, out)) && ok;
+          } else { out('   ⏭️  not confirmed — nothing placed'); }
+        }
         if (args.fillTest) {
           if (await confirm(`FILL TEST on ${name}: ${args.side} ~$${TEST_USD} of L1X at the ${args.side === 'buy' ? 'best ask' : 'best bid'} — this trades (fee ~$0.001).`, args.yes, out)) {
             ok = (await fillTest(c, args.side, out)) && ok;
@@ -510,7 +661,7 @@ async function main() {
         ok = false;
         out(`   ❌ ${e.message}`);
       }
-    } else if (!ok && (args.orderTest || args.fillTest || args.multiTest)) {
+    } else if (!ok && anyOrders) {
       out('   ⏭️  read-only check failed — order test not started');
     }
     results.push(ok);
@@ -525,4 +676,4 @@ async function main() {
 
 if (require.main === module) main();
 
-module.exports = { parseArgs, testOrderId, sizeFor, placeAndCancel, cancelAllCheck, fillTest, multiTest, readOnlyCheck, MAX_TEST_USD };
+module.exports = { parseArgs, testOrderId, sizeFor, placeAndCancel, cancelAllCheck, fillTest, multiTest, loadTest, readOnlyCheck, MAX_TEST_USD };
