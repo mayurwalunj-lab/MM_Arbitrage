@@ -10,6 +10,9 @@ npm-debug.log*
 # Arb monitor runtime state (flags, opportunity log)
 arb/state/
 
+# LBank volume bot: last Start/Stop from the dashboard (for auto-start)
+lbank/state/
+
 # Legacy per-project installs
 Market_Making_Bitmart/node_modules/
 Market_making_Lbank/node_modules/

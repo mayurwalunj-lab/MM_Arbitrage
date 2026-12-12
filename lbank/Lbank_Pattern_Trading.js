@@ -6,6 +6,7 @@ const path = require('path');
 const mysql = require('mysql2/promise');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const priceBand = require('../shared/price_band'); // dynamic DEX-following band (off unless DYNAMIC_BAND=true)
+const engineState = require('./engineState'); // auto-start after a restart (LBANK_VOLUME_AUTOSTART=true)
 
 // --- SERVER SETUP ---
 const app = express();
@@ -1092,14 +1093,25 @@ io.on('connection', (socket) => {
         socket.emit('config_data', CONFIG);
         broadcastLog("⚙️ Config Updated.", 'info');
     });
-    socket.on('start_engine', () => { if(!isRunning) runLiveEngine(); });
-    socket.on('stop_engine', async () => { isRunning = false; await cancelAllOrders(); io.emit('status_update', false); });
+    // The dashboard's Start / Stop are remembered, so an auto-start after a
+    // restart never undoes a deliberate Stop (see lbank/engineState.js).
+    socket.on('start_engine', () => { engineState.writeWanted('running'); if(!isRunning) runLiveEngine(); });
+    socket.on('stop_engine', async () => { engineState.writeWanted('stopped'); isRunning = false; await cancelAllOrders(); io.emit('status_update', false); });
 });
 
 (async function startServer() {
     await initDatabase();
     server.listen(5001, () => {
         console.log('✅ LBANK PURE VOLUME BOT RUNNING ON PORT 5001');
+        const enabled = engineState.autoStartEnabled();
+        const wanted = engineState.readWanted();
+        if (engineState.shouldAutoStart({ enabled, wanted })) {
+            const ms = engineState.autoStartDelayMs();
+            broadcastLog(`▶️ Auto-start (LBANK_VOLUME_AUTOSTART): starting the engine in ${Math.round(ms / 1000)}s`, 'info');
+            setTimeout(() => { if (!isRunning) runLiveEngine(); }, ms);
+        } else if (enabled) {
+            broadcastLog('⏸️ Auto-start skipped: the engine was stopped from the dashboard. Press Start Engine to run it.', 'info');
+        }
     });
 })();
 
