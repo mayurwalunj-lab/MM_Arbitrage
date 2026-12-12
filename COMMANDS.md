@@ -187,6 +187,20 @@ need `--live-account` (and skip the cancel-all check, which would cancel every o
    `pm2 restart LBank_GridManager alerts_monitor --update-env`. The bot logs `API v3`.
 5. Roll back: remove the line (or set `v2`) and restart the same way.
 
+### LBank volume bot auto-start
+
+The volume bot's engine normally starts only from its dashboard (Start Engine),
+so a restart (deploy, crash, reboot) leaves volume trading off. With
+`LBANK_VOLUME_AUTOSTART=true` in `.env` it starts the engine by itself 10 s
+after a restart (`LBANK_VOLUME_AUTOSTART_DELAY_MS`), unless the last dashboard
+action was **Stop Engine**: that is remembered in `lbank/state/volume_engine.json`,
+so a restart never undoes a deliberate stop. It runs with the `.env` settings
+(dashboard config changes are not kept across restarts, as before).
+```bash
+cat lbank/state/volume_engine.json                      # 🟢 last dashboard Start/Stop
+pm2 logs Lbank_Pattern_Trading --lines 20 | grep -E "Auto-start|STARTING"   # 🟢 did it auto-start?
+```
+
 ---
 
 ## 3b. Database consolidation (Option A)
