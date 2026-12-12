@@ -7,6 +7,7 @@ const mysql = require('mysql2/promise');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const priceBand = require('../shared/price_band'); // dynamic DEX-following band (off unless DYNAMIC_BAND=true)
 const engineState = require('./engineState'); // auto-start after a restart (LBANK_VOLUME_AUTOSTART=true)
+const { formatOrder } = require('./orderSize'); // order amount / price at the exchange's precision
 
 // --- SERVER SETUP ---
 const app = express();
@@ -714,12 +715,17 @@ async function validateAndPlaceTradeWithFallback(botA, botB, side, usdSize, pric
     let res = tryPair(preferredMakerBotName) || tryPair(preferredMakerBotName === 'botA' ? 'botB' : 'botA');
     if (!res) return { success: false, reason: 'Insufficient Funds' };
 
+    // Amount / price at the exchange's own precision (V3: L1X quantity step
+    // 0.01 — 4 decimals are refused with 2022013). Maker and taker share them.
+    const order = formatOrder(res.makerBot, CONFIG.pair, usdSize / price, price, { dryRun: CONFIG.dryRun });
+    if (!order) return { success: false, reason: 'Order size rounds to 0' };
+
     return {
         success: true,
         makerBot: res.makerBot, takerBot: res.takerBot, makerBotName: res.makerName, takerBotName: res.takerName,
-        finalUsdSize: usdSize,
-        finalAmountStr: (usdSize / price).toFixed(4),
-        finalPriceStr: price.toFixed(4),
+        finalUsdSize: order.usd,
+        finalAmountStr: order.amountStr,
+        finalPriceStr: order.priceStr,
         side
     };
 }
@@ -880,7 +886,7 @@ async function runLiveEngine() {
             const tradeInfo = await validateAndPlaceTradeWithFallback(botA, botB, side, usdSize, targetPrice, preferredMakerBotName);
 
             if (!tradeInfo.success) {
-                broadcastLog("⚠️ Funds low.", 'warn');
+                broadcastLog(tradeInfo.reason === 'Insufficient Funds' ? "⚠️ Funds low." : `⚠️ Skipped: ${tradeInfo.reason}.`, 'warn');
                 await delay(5000); continue;
             }
 
