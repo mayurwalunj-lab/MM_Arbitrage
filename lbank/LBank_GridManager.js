@@ -11,6 +11,7 @@ const fs = require('fs');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 const priceBand = require('../shared/price_band'); // dynamic DEX-following band (off unless DYNAMIC_BAND=true)
 const { classifyGoneOrder } = require('./gridFills');
+const { createPacer } = require('./gridPacing'); // refresh pacing that counts the API calls' own time
 
 // Signals the arb monitor (arb/monitor.js) that our orders are being
 // mass-cancelled, so it must not trust the L1X orderbook during this window.
@@ -735,12 +736,17 @@ async function maintainGrid(bot, centerPrice, symbol) {
         const totalPlacements = targetBuyOrders.length + targetSellOrders.length;
         const totalOperations = totalCancellations + totalPlacements;
         
-        // Calculate delay between operations (spread over 5 minutes)
-        // Leave 10 seconds buffer at the end
-        const operationTimeWindow = (GRID_CONFIG.orderOperationTimeWindow - 10) * 1000; // Convert to ms
-        const delayPerOperation = totalOperations > 0 ? Math.max(1000, operationTimeWindow / totalOperations) : 1000;
+        // Spread the operations so the last one starts PACE_SPARE_SECONDS before
+        // the window ends (30 s before the hard stop). Each wait is worked out
+        // again from the time actually left, so the API calls' own time (and a
+        // slow LBank) is absorbed instead of pushing the refresh past the stop.
+        // (A fixed window/ops wait took 306-330 s against the 310 s stop.)
+        const PACE_SPARE_SECONDS = 20;
+        const paceDeadline = startTime + (GRID_CONFIG.orderOperationTimeWindow - PACE_SPARE_SECONDS) * 1000;
+        const pacer = createPacer({ totalOps: totalOperations, deadline: paceDeadline, sleep: delay });
+        const firstWaitS = totalOperations > 0 ? Math.max(1, (paceDeadline - Date.now()) / totalOperations / 1000) : 0;
         
-        log(`⏱️ Spreading ${totalOperations} operations over ${GRID_CONFIG.orderOperationTimeWindow}s (${(delayPerOperation/1000).toFixed(1)}s delay between operations)`, 'info');
+        log(`⏱️ Spreading ${totalOperations} operations to finish by ${GRID_CONFIG.orderOperationTimeWindow - PACE_SPARE_SECONDS}s (~${firstWaitS.toFixed(1)}s between operations, adjusted as it goes)`, 'info');
         
         // Replace orders one at a time, PLACING the new order before CANCELLING
         // the old one, so a side never goes empty and the depth within 1% holds
@@ -763,7 +769,7 @@ async function maintainGrid(bot, centerPrice, symbol) {
             } catch (e) {
                 log(`⚠️ Failed to cancel ${side} order: ${e.message}`, 'warn');
             }
-            await delay(delayPerOperation); // Wait to avoid rate limits
+            await pacer.pace(); // Wait to avoid rate limits
         };
         const canFund = (side, order, bal) => !!bal && (side === 'buy'
             ? bal.usdt >= parseFloat(order.price) * parseFloat(order.amount)
@@ -791,7 +797,7 @@ async function maintainGrid(bot, centerPrice, symbol) {
                     log(side === 'buy'
                         ? `⚠️ Insufficient/unknown USDT for buy order ${i+1}. Need $${orderSizeUsdt.toFixed(2)}, have $${currentBal ? currentBal.usdt.toFixed(2) : 'n/a'}`
                         : `⚠️ Insufficient/unknown L1X for sell order ${i+1}. Need ${newOrder.amount}, have ${currentBal ? currentBal.l1x.toFixed(4) : 'n/a'}`, 'warn');
-                    await delay(delayPerOperation); // Still wait to maintain timing
+                    await pacer.pace(); // Still wait to maintain timing
                     return;
                 }
 
@@ -818,10 +824,10 @@ async function maintainGrid(bot, centerPrice, symbol) {
                         action: 'PLACED',
                         priceRange: `${newOrder.range.minPrice}-${newOrder.range.maxPrice}`
                     });
-                    await delay(delayPerOperation); // Wait to avoid rate limits
+                    await pacer.pace(); // Wait to avoid rate limits
                 } catch (e) {
                     log(`❌ Failed to place ${side} order ${i+1} @ $${newOrder.price}: ${e.message}`, 'warn');
-                    await delay(delayPerOperation); // Still wait even on error
+                    await pacer.pace(); // Still wait even on error
                 }
                 if (oldOrder && !oldDone) await cancelOld(side, oldOrder);
         };
@@ -868,6 +874,7 @@ async function maintainGrid(bot, centerPrice, symbol) {
 // ============================================================
 let isRunning = false;
 let gridLoopInterval = null;
+let gridRefreshBusy = false; // a refresh is in progress (no overlapping refreshes)
 let gridBot = null;
 let gridSymbol = null;
 
@@ -916,7 +923,13 @@ async function startGridManager() {
     // Set up periodic refresh
     gridLoopInterval = setInterval(async () => {
         if (!isRunning) return;
-        
+        // Never run two refreshes at once (they would place and cancel over
+        // each other): if the last one is still going, skip this tick.
+        if (gridRefreshBusy) {
+            log('⏭️ Previous grid refresh still running, skipping this one.', 'warn');
+            return;
+        }
+        gridRefreshBusy = true;
         try {
             const price = await getCurrentPrice(gridBot, GRID_CONFIG.pair);
             if (price) {
@@ -924,6 +937,8 @@ async function startGridManager() {
             }
         } catch (e) {
             log(`⚠️ Error in grid loop: ${e.message}`, 'warn');
+        } finally {
+            gridRefreshBusy = false;
         }
     }, GRID_CONFIG.refreshIntervalSeconds * 1000);
     
