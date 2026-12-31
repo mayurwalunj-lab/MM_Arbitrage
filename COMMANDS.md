@@ -281,6 +281,9 @@ pm2 start ecosystem.config.js --only alerts_monitor && pm2 save
 - [ ] `npm install`
 - [ ] copy `.env.example` → `.env`, fill all keys
 - [ ] `ETH_RPC_URL` set (e.g. your node provider or a public RPC)
+  - If it fails (rate limit, monthly quota, down) the bots fail over to 5 public
+    endpoints (`uniswap/rpcFailover.js`), logging `ETH RPC <host> failed (...)`.
+    `ETH_RPC_FALLBACK_URLS` sets your own list, `none` turns fallbacks off.
 - [ ] `npm run check` passes
 - [ ] `npm run test:preflight` passes
 - [ ] `npm run uniswap:check` shows the right pool (fee 100, L1X/WETH)
