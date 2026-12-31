@@ -6,6 +6,7 @@
 
 const { ethers } = require('ethers');
 const ccxt = require('ccxt');
+const { FailoverRpcProvider, rpcUrlList } = require('./rpcFailover'); // ETH_RPC_URL + public fallbacks
 
 const ERC20_ABI = [
   'function name() view returns (string)',
@@ -76,6 +77,9 @@ function envNumber(name, min, max) {
 function getConfig() {
   return {
     rpcUrl: requiredEnv('ETH_RPC_URL'),
+    // Tried after ETH_RPC_URL when it fails (rate limit, quota, down). Unset =
+    // the public defaults in uniswap/rpcFailover.js; "none" = no fallbacks.
+    rpcFallbackUrls: process.env.ETH_RPC_FALLBACK_URLS,
     walletAddress: process.env.UNISWAP_WALLET_ADDRESS ? ethers.getAddress(process.env.UNISWAP_WALLET_ADDRESS) : null,
     privateKey: process.env.UNISWAP_WALLET_PRIVATE_KEY || '',
     chainId: envNumber('UNISWAP_CHAIN_ID', 1, 999999999),
@@ -101,8 +105,19 @@ function getConfig() {
   };
 }
 
+// One provider per endpoint list for the whole process. Callers (the price
+// band reads every few seconds) used to make a new provider per read, each
+// starting with its own chain-id check: wasted RPC quota.
+const providers = new Map();
 function getProvider(config) {
-  return new ethers.JsonRpcProvider(config.rpcUrl, config.chainId);
+  const urls = rpcUrlList(config.rpcUrl, config.rpcFallbackUrls);
+  const key = `${config.chainId}|${urls.join(',')}`;
+  let p = providers.get(key);
+  if (!p) {
+    p = new FailoverRpcProvider(urls, config.chainId);
+    providers.set(key, p);
+  }
+  return p;
 }
 
 function getWallet(config, provider, requirePrivateKey = false) {
